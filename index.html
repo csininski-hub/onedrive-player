@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="My Music">
+<title>My Music Player</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; font-family: -apple-system, sans-serif; background: #111; color: #eee; padding-bottom: 230px; }
+  button { font: inherit; color: inherit; background: #333; border: 0; border-radius: 10px; padding: 12px 16px; }
+  header { position: sticky; top: 0; background: #111; padding: 12px 16px; display: flex; align-items: center; gap: 12px; }
+  h1 { font-size: 20px; margin: 0; }
+  #message { padding: 0 16px; color: #ffb74d; }
+  #signIn, #playAlbum { margin: 12px 16px; background: #1e88e5; }
+  .row { display: flex; align-items: center; border-bottom: 1px solid #2a2a2a; }
+  .row button { flex: 1; text-align: left; background: none; border-radius: 0; padding: 15px 16px; }
+  .row input { width: 24px; height: 24px; margin: 0 16px; }
+  .row.current { color: #64b5f6; }
+  footer { position: fixed; bottom: 0; left: 0; right: 0; background: #1c1c1c; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); text-align: center; }
+  #selection { display: flex; gap: 8px; margin-bottom: 12px; }
+  #playSelected { flex: 1; background: #1e88e5; }
+  #songTitle { font-weight: 600; }
+  #songAlbum { font-size: 14px; color: #aaa; margin-top: 2px; }
+  #progress { width: 100%; margin: 12px 0; }
+</style>
+</head>
+<body>
+<header>
+  <button id="back" hidden>‹ Back</button>
+  <h1 id="heading">My Music</h1>
+</header>
+<p id="message"></p>
+<button id="signIn" hidden>Sign in with Microsoft</button>
+<button id="playAlbum" hidden>Play album</button>
+<div id="list"></div>
+
+<footer>
+  <div id="selection" hidden>
+    <button id="playSelected"></button>
+    <button id="clear">Clear</button>
+  </div>
+  <div id="player" hidden>
+    <div id="songTitle"></div>
+    <div id="songAlbum"></div>
+    <input id="progress" type="range" min="0" max="1" step="any" value="0" aria-label="Song position">
+    <button id="previous">Previous</button>
+    <button id="play">Play</button>
+    <button id="next">Next</button>
+  </div>
+</footer>
+<audio id="audio"></audio>
+
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3.30.0/lib/msal-browser.min.js"
+  integrity="sha384-YnOjsoOxSYo65h1BXWnSq24bFbqW8HfzMWSEQxYEMRmjW9Vl1J3HZI3iZxqNYvIi" crossorigin="anonymous"></script>
+<script>
+const CLIENT_ID = "34209051-f22c-4b37-8fe1-87e39b9aea82";
+const MUSIC_FOLDER = "iPod Export";
+const SCOPES = ["Files.Read"];
+
+const $ = id => document.getElementById(id);
+const audio = $("audio");
+
+const microsoft = new msal.PublicClientApplication({
+  auth: {
+    clientId: CLIENT_ID,
+    authority: "https://login.microsoftonline.com/consumers",
+    redirectUri: location.origin + location.pathname
+  },
+  cache: { cacheLocation: "localStorage" }
+});
+
+let folders = [];
+let queue = [];
+let position = 0;
+let selected = [];
+let nextUrl = null;
+let playRequest = 0;
+let retried = false;
+
+// ---------- OneDrive ----------
+
+async function graph(path) {
+  let token;
+  try {
+    const result = await microsoft.acquireTokenSilent({
+      scopes: SCOPES,
+      account: microsoft.getAllAccounts()[0],
+      cacheLookupPolicy: msal.CacheLookupPolicy.AccessTokenAndRefreshToken
+    });
+    token = result.accessToken;
+  } catch (error) {
+    if (!navigator.onLine) throw new Error("No internet connection.");
+    $("signIn").hidden = false;
+    throw new Error("Please sign in again.");
+  }
+  const url = path.startsWith("https://") ? path : "https://graph.microsoft.com/v1.0/me/drive" + path;
+  const response = await fetch(url, { headers: { Authorization: "Bearer " + token } });
+  if (!response.ok) {
+    const error = new Error(`OneDrive error (${response.status}). Please try again.`);
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
+}
+
+async function findMusicFolder() {
+  try {
+    return await graph("/root:/" + encodeURIComponent(MUSIC_FOLDER));
+  } catch (error) {
+    if (error.status !== 404) throw error;
+  }
+  const results = await graph(`/root/search(q='${encodeURIComponent(MUSIC_FOLDER)}')`);
+  const folder = results.value.find(item => item.folder && item.name === MUSIC_FOLDER);
+  if (!folder) throw new Error(`Could not find a folder called "${MUSIC_FOLDER}" in OneDrive.`);
+  return folder;
+}
+
+async function getItems(folderId) {
+  let items = [];
+  let page = `/items/${folderId}/children?$top=200&$select=id,name,folder`;
+  while (page) {
+    const result = await graph(page);
+    items = items.concat(result.value);
+    page = result["@odata.nextLink"];
+  }
+  return items.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+
+async function getSongUrl(song) {
+  const item = await graph("/items/" + song.id);
+  return item["@microsoft.graph.downloadUrl"];
+}
+
+// ---------- Browsing ----------
+
+async function showFolder() {
+  const folder = folders[folders.length - 1];
+  $("heading").textContent = folder.name;
+  $("back").hidden = folders.length === 1;
+  $("playAlbum").hidden = true;
+  $("list").replaceChildren();
+  $("message").textContent = "Loading…";
+  try {
+    const items = await getItems(folder.id);
+    if (folder !== folders[folders.length - 1]) return;
+    $("message").textContent = "";
+    const songs = items.filter(item => /\.(mp3|m4a|aac|wav|flac)$/i.test(item.name)).map(item => ({
+      id: item.id,
+      title: item.name.replace(/\.[^.]+$/, "").replace(/^\d+ - /, ""),
+      album: folder.name
+    }));
+    items.filter(item => item.folder).forEach(addFolderRow);
+    songs.forEach((song, index) => addSongRow(song, songs, index));
+    $("playAlbum").hidden = songs.length === 0;
+    $("playAlbum").onclick = () => startQueue(songs, 0);
+    highlightCurrent();
+    window.scrollTo(0, 0);
+  } catch (error) {
+    if (folder === folders[folders.length - 1]) $("message").textContent = error.message;
+  }
+}
+
+function addRow(text, onclick) {
+  const row = document.createElement("div");
+  row.className = "row";
+  const button = document.createElement("button");
+  button.textContent = text;
+  button.onclick = onclick;
+  row.append(button);
+  $("list").append(row);
+  return row;
+}
+
+function addFolderRow(item) {
+  addRow(item.name + "  ›", () => {
+    folders.push(item);
+    showFolder();
+  });
+}
+
+function addSongRow(song, songs, index) {
+  const row = addRow(song.title, () => startQueue(songs, index));
+  row.dataset.id = song.id;
+  const tick = document.createElement("input");
+  tick.type = "checkbox";
+  tick.setAttribute("aria-label", "Select " + song.title);
+  tick.checked = selected.some(item => item.id === song.id);
+  tick.onchange = () => {
+    if (tick.checked) selected.push(song);
+    else selected = selected.filter(item => item.id !== song.id);
+    showSelection();
+  };
+  row.append(tick);
+}
+
+function showSelection() {
+  $("selection").hidden = selected.length === 0;
+  $("playSelected").textContent = `Play selected (${selected.length})`;
+}
+
+function clearSelection() {
+  selected = [];
+  document.querySelectorAll(".row input").forEach(tick => tick.checked = false);
+  showSelection();
+}
+
+function highlightCurrent() {
+  document.querySelectorAll(".row").forEach(row =>
+    row.classList.toggle("current", Boolean(queue[position]) && row.dataset.id === queue[position].id));
+}
+
+// ---------- Playing ----------
+
+function startQueue(songs, index) {
+  // Loading during the tap itself tells iOS that this page may play sound
+  audio.load();
+  queue = songs.slice();
+  playSong(index);
+}
+
+async function playSong(index, readyUrl, startAt = 0) {
+  const request = ++playRequest;
+  position = index;
+  nextUrl = null;
+  const song = queue[index];
+  $("player").hidden = false;
+  $("songTitle").textContent = song.title;
+  $("songAlbum").textContent = song.album;
+  $("progress").value = 0;
+  highlightCurrent();
+  if ("mediaSession" in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: song.title, artist: song.album });
+  }
+  try {
+    if (!readyUrl) audio.pause();
+    const url = readyUrl || await getSongUrl(song);
+    if (request !== playRequest) return;
+    audio.src = url;
+    if (startAt) audio.addEventListener("loadedmetadata", () => audio.currentTime = startAt, { once: true });
+    play();
+    // Get the next song's link early so there is no wait when the screen is locked
+    if (index + 1 < queue.length) {
+      const link = await getSongUrl(queue[index + 1]);
+      if (request === playRequest) nextUrl = link;
+    }
+  } catch (error) {
+    if (request === playRequest) $("message").textContent = error.message;
+  }
+}
+
+function play() {
+  audio.play().catch(error => {
+    if (error.name === "NotAllowedError") $("message").textContent = "Tap Play to start.";
+  });
+}
+
+function next() {
+  if (position + 1 < queue.length) {
+    retried = false;
+    playSong(position + 1, nextUrl);
+  }
+}
+
+function previous() {
+  if (audio.currentTime > 3 || position === 0) audio.currentTime = 0;
+  else {
+    retried = false;
+    playSong(position - 1);
+  }
+}
+
+audio.onplay = () => $("play").textContent = "Pause";
+audio.onpause = () => $("play").textContent = "Play";
+audio.onplaying = () => { retried = false; $("message").textContent = ""; };
+audio.onended = next;
+audio.ontimeupdate = () => { if (audio.duration) $("progress").value = audio.currentTime / audio.duration; };
+audio.onerror = () => {
+  // OneDrive links expire after a while, so get a fresh one and carry on from the same place
+  if (!retried) {
+    retried = true;
+    playSong(position, null, audio.currentTime);
+  } else {
+    $("message").textContent = "Could not play this song.";
+  }
+};
+
+$("play").onclick = () => audio.paused ? play() : audio.pause();
+$("next").onclick = next;
+$("previous").onclick = previous;
+$("progress").oninput = () => { if (audio.duration) audio.currentTime = $("progress").value * audio.duration; };
+$("playSelected").onclick = () => { startQueue(selected, 0); clearSelection(); };
+$("clear").onclick = clearSelection;
+$("back").onclick = () => { folders.pop(); showFolder(); };
+$("signIn").onclick = () => microsoft.loginRedirect({ scopes: SCOPES });
+
+if ("mediaSession" in navigator) {
+  navigator.mediaSession.setActionHandler("play", play);
+  navigator.mediaSession.setActionHandler("pause", () => audio.pause());
+  navigator.mediaSession.setActionHandler("nexttrack", next);
+  navigator.mediaSession.setActionHandler("previoustrack", previous);
+}
+
+// ---------- Start ----------
+
+async function start() {
+  try {
+    await microsoft.initialize();
+    await microsoft.handleRedirectPromise();
+    if (microsoft.getAllAccounts().length === 0) {
+      $("signIn").hidden = false;
+      return;
+    }
+    $("message").textContent = "Loading…";
+    folders = [await findMusicFolder()];
+    showFolder();
+  } catch (error) {
+    $("message").textContent = error.message;
+    if (microsoft.getAllAccounts().length === 0) $("signIn").hidden = false;
+  }
+}
+start();
+</script>
+</body>
+</html>
